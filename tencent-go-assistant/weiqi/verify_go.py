@@ -11,13 +11,13 @@ def rules():
     assert all(point(coord(p))==p for p in range(361))
     assert coord(60)=='D16' and coord(72)=='Q16' and coord(300)=='Q4'
     record = Record(Position(EMPTY,'B','W'))
-    assert record.query(1) is None
+    assert record.query(1)['moves']==[]
     b = play(EMPTY,'B',0)
     record.advance(Position(b,'W','W'))
     assert record.query(2)['moves']==[('B','A19')]
     b = play(b,'W',1)
     record.advance(Position(b,'B','W'))
-    assert record.query(3) is None
+    assert record.query(3)['moves']==record.moves
     b = play(b,'B',72)
     captured = play(b,'W',19)
     assert captured[0]=='.'
@@ -30,7 +30,7 @@ def rules():
     else:
         raise AssertionError('accepted an incomplete capture')
     record.advance(Position(captured,'B','W'))
-    assert len(record.moves)==4 and record.query(4) is None
+    assert len(record.moves)==4 and record.query(4)['moves']==record.moves
     record.advance(Position(captured,'W','W'))
     assert record.query(5)['moves'][-1]==('B','pass')
     try:
@@ -41,7 +41,7 @@ def rules():
         raise AssertionError('suicide')
     record.advance(Position(EMPTY,'B','W'))
     assert record.moves==[]
-    print('PASS coordinates, capture, missed frame, pass, turn gating, reset')
+    print('PASS coordinates, capture, missed frame, pass, both turns, reset')
 
 
 def check_preview():

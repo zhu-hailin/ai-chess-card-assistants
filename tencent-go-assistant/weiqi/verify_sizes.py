@@ -1,8 +1,10 @@
 """Offline multi-size Go checks, including actual local KataGo analysis."""
+import os
+import time
 import cv2
 import numpy as np
 from assistant_go import board_image
-from board import Position, coord, point, read, play
+from board import BoardReader, Position, coord, point, read, play
 from kata import Record, Engine
 
 
@@ -62,7 +64,67 @@ def ranked():
     print('PASS ranked badges, three stones, both turns and missing clock')
 
 
+def recognition():
+    from unittest.mock import patch
+    # Sparse 19-line openings used to look like empty 9-line boards.
+    def opening(n,shift=0):
+        a = np.full((839,1492,3),128,np.uint8)
+        a[48:830,98+shift:879+shift]=(145,202,232)
+        a[94:110,1033:1050]=25
+        a[94:110,1309:1325]=225
+        a[190:215,980:1045]=(50,200,230)
+        span = {9:648,13:712,19:728}[n]
+        def xy(i,j):
+            return (488+shift+round(span*(i/(n-1)-.5)),439+round(span*(j/(n-1)-.5)))
+        for i in range(n):
+            cv2.line(a,xy(i,0),xy(i,n-1),(55,76,96),1)
+            cv2.line(a,xy(0,i),xy(n-1,i),(55,76,96),1)
+        radius = round(.47*span/(n-1))
+        cv2.circle(a,xy(n//2,n//2),radius,(33,)*3,-1)
+        cv2.circle(a,xy(3,n-4),radius,(225,)*3,-1)
+        return a
+
+    for n in (9,13,19):
+        for shift in (-32,0,40):
+            f = opening(n,shift)
+            for w in (800,960,1152,1492,1920):
+                pos,g = read(cv2.resize(f,(w,round(w*9/16))))
+                assert pos.n==n and pos.board[n*n//2]=='B' and pos.board[(n-4)*n+3]=='W', (n,shift,w)
+                assert pos.board.count('.')==n*n-2
+    big,small = opening(19),opening(9)
+    reader = BoardReader()
+    for _ in range(2):
+        reader.read(1,big)
+    assert reader.locked==19
+    for _ in range(3):
+        try:
+            reader.read(1,small)
+        except ValueError as exc:
+            assert '路数' in str(exc)
+        else:
+            raise AssertionError('unstable size accepted')
+    assert reader.read(1,small)[0].n==reader.locked==9
+    assert reader.read(2,big)[0].n==19 and reader.locked is None
+    reader.read(2,big)
+    reader.reset()
+    assert reader.locked is None
+    pos,g = read(big)
+    _,other = read(small)
+    with patch('board.grid_candidates',return_value=[other,g]), patch(
+            'board.stones',side_effect=[ValueError('blocked'),pos.board]) as sample:
+        assert read(big)==(pos,g) and sample.call_count==2
+    big[413:465,462:514]=(100,50,170)
+    try:
+        read(big,preferred=9)
+    except ValueError as exc:
+        assert '遮挡' in str(exc)
+    else:
+        raise AssertionError('occlusion accepted as another board')
+    print('PASS sparse openings, resizing, relocation, size lock, fallback and occlusion')
+
+
 def verify():
+    recognition()
     ranked()
     record=Record(Position('.'*361,'B','W'))
     for n in (9,13,19):
@@ -73,19 +135,33 @@ def verify():
         b=play(b,'W',1)
         assert play(b,'W',n)[0]=='.'
         record.advance(Position('.'*n**2,'B','W'))
-        assert record.query(1) is None and not record.moves
+        assert record.query(1)['boardXSize']==n and not record.moves
         record.advance(Position(play('.'*n**2,'B',0),'W','W'))
         assert record.query(2)['moves']==[('B','A'+str(n))]
     print('PASS 27 boards, coordinates, rendering, captures and switch')
-    engine=Engine()
+    engine=Engine(os.devnull)
     try:
         for n in (9,13,19):
             pos=Position(play('.'*n**2,'B',2*n+n-3),'W','W')
             query=Record(pos).query(n)
             assert query['boardXSize']==query['boardYSize']==n
-            result=engine.analyze(query)
-            play(pos.board,pos.turn,result[0])
-            print(n,coord(result[0],n),result[3])
+            engine.replace(query)
+            deadline=time.monotonic()+60
+            prev=0
+            while time.monotonic()<deadline:
+                result=engine.poll()
+                if result is None:
+                    continue
+                assert result.searching and len(result.ownership)==n*n
+                play(pos.board,pos.turn,result.move)
+                if prev and result.visits>max(prev,160):
+                    break
+                prev=result.visits
+            else:
+                raise AssertionError('missing streaming reports')
+            print(n,coord(result.move,n),result.visits)
+        engine.replace(None)
+        assert engine.active is None
     finally:
         engine.close()
 

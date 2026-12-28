@@ -1,4 +1,7 @@
 import json
+from dataclasses import dataclass
+import threading
+import queue
 import logging
 from pathlib import Path
 import subprocess
@@ -44,45 +47,98 @@ class Record:
         self.current = new
 
     def query(self, version):
-        if self.current.turn != self.current.mine:
-            return None
         return dict(id=str(version), rules='chinese', komi=7.5, boardXSize=self.current.n, boardYSize=self.current.n,
+                    reportDuringSearchEvery=0.35, includeOwnership=True,
                     initialPlayer=self.initial.turn, moves=self.moves.copy(),
                     initialStones=[[c,coord(p,self.initial.n)] for p,c in enumerate(self.initial.board) if c!='.'])
 
 
+@dataclass(frozen=True)
+class Analysis:
+    move: int | None
+    black: float
+    lead: float
+    visits: int
+    ownership: tuple
+    searching: bool
+
+
+def parse_result(r,n):
+    # analysis.cfg fixes both winrate and ownership to Black's perspective.
+    root = r['rootInfo']
+    best = min(r['moveInfos'],key=lambda m:m['order'])
+    ownership = tuple(r.get('ownership',()))
+    if ownership and len(ownership)!=n*n:
+        raise ValueError('归属数据与棋盘大小不符')
+    return Analysis(point(best['move'],n),root['winrate'],root['scoreLead'],
+                    root['visits'],ownership,r.get('isDuringSearch',False))
+
+
 class Engine:
-    def __init__(self):
-        with (HERE/'引擎.log').open('w',encoding='utf-8') as log:
+    def __init__(self, log_path=HERE/'引擎.log'):
+        with open(log_path,'w',encoding='utf-8') as log:
             self.proc = subprocess.Popen([str(HERE/'engine/katago.exe'), 'analysis',
                                           '-model','network.bin.gz','-config','analysis.cfg'],
                                          cwd=HERE, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                          stderr=log, text=True, encoding='utf-8',
                                          creationflags=subprocess.CREATE_NO_WINDOW)
 
-    def analyze(self, query):
+        self.lines = queue.Queue()
+        self.active = None
+        self.reader = threading.Thread(target=self._read,daemon=True)
+        self.reader.start()
+
+    def _read(self):
+        try:
+            for line in self.proc.stdout:
+                self.lines.put(line)
+        finally:
+            self.lines.put(None)
+
+    def send(self,query):
         self.proc.stdin.write(json.dumps(query)+'\n')
         self.proc.stdin.flush()
-        for line in self.proc.stdout:
-            r = json.loads(line)
-            if 'error' in r:
-                raise RuntimeError(r['error'])
-            if 'warning' in r:
-                logging.warning('KataGo %s',r['warning'])
-                continue
-            if r.get('id') == query['id'] and not r.get('isDuringSearch'):
-                if not r['moveInfos']:
-                    raise ValueError('当前棋局没有可分析的落点')
-                best = min(r['moveInfos'],key=lambda m:m['order'])
-                return point(best['move'],query['boardXSize']),best['winrate'],best['scoreLead'],r['rootInfo']['visits']
-        raise RuntimeError('KataGo 意外退出，请查看引擎日志')
+
+    def replace(self,query):
+        if self.active:
+            old = self.active['id']
+            self.send(dict(id='stop-'+old,action='terminate',terminateId=old))
+        self.active = query
+        if query:
+            self.send(query)
+
+    def poll(self,timeout=.05):
+        try:
+            line = self.lines.get(timeout=timeout)
+        except queue.Empty:
+            return None
+        if line is None:
+            raise RuntimeError('KataGo 意外退出，请查看引擎日志')
+        r = json.loads(line)
+        if 'error' in r:
+            raise RuntimeError(r['error'])
+        if 'warning' in r:
+            logging.warning('KataGo %s',r['warning'])
+            return None
+        if not self.active or r.get('id')!=self.active['id']:
+            return None
+        n = self.active['boardXSize']
+        if not r.get('isDuringSearch'):
+            self.active = None
+        if not r.get('moveInfos'):
+            if self.active:
+                return None
+            raise ValueError('当前棋局没有可分析的落点')
+        return parse_result(r,n)
 
     def close(self):
         if self.proc.poll() is None:
-            self.proc.stdin.close()
             try:
+                self.replace(None)
+                self.proc.stdin.close()
                 self.proc.wait(2)
-            except subprocess.TimeoutExpired:
+            except (OSError, subprocess.TimeoutExpired):
                 self.proc.terminate()
                 self.proc.wait()
+        self.reader.join(1)
         self.proc.stdout.close()

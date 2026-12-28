@@ -86,16 +86,17 @@ class Grid:
                 round(min(self.dx, self.dy)))
 
 
-def axis(profile, center, n):
+def axis(profile, center, n, extent=780):
     # Fit the full span and centre together; smaller boards have wider margins.
-    spans = np.arange(590, 761, 2)[:, None, None]
-    centers = center + np.arange(-7, 8)[:, None]
+    spans = np.arange(round(.73*extent), round(.99*extent)+1, 2)[:, None, None]
+    centers = center + np.arange(-24, 25)[:, None]
     expected = np.rint(centers + spans*np.linspace(-.5,.5,n)).astype(int)
     smooth = cv2.GaussianBlur(profile[None,:],(7,1),1.3)[0]
-    scores = np.minimum(smooth[expected], 38).mean(axis=2)
+    scores = np.minimum(smooth[expected.clip(0,len(profile)-1)], 38).mean(axis=2)
     target = expected[np.unravel_index(scores.argmax(),scores.shape)]
     nearby = target[:,None] + np.arange(-5,6)
-    peaks = target + profile[nearby].argmax(axis=1)-5
+    peaks = target + profile[nearby.clip(0,len(profile)-1)].argmax(axis=1)-5
+    if peaks.min()<0 or peaks.max()>=len(profile): return None
     ok = profile[peaks] > 7
     if ok.sum() < .58*n:
         return None
@@ -108,19 +109,55 @@ def axis(profile, center, n):
     return float(start),float(step),float(scores.max()*ok.mean())
 
 
-def detect_grid(gray):
-    vertical = cv2.morphologyEx(gray[75:803],cv2.MORPH_BLACKHAT,np.ones((1,11),np.uint8))
-    horizontal = cv2.morphologyEx(gray[:,125:852],cv2.MORPH_BLACKHAT,np.ones((11,1),np.uint8))
+def board_bounds(f):
+    # Estimate the wooden square separately from the player panel.
+    b,g,r = cv2.split(f[:,:960:2].astype(np.int16))
+    wood = (r-b>42) & (g-b>22) & (r>170)
+    xs = np.flatnonzero(wood.mean(axis=0)>.32)*2
+    ys = np.flatnonzero(wood.mean(axis=1)>.27)
+    if xs.size and ys.size:
+        w,h = int(np.ptp(xs))+2,int(np.ptp(ys))+1
+        if 600 <= min(w,h) and abs(w-h)<32:
+            return (int(xs[0])+w//2,int(ys[0])+h//2,(w+h)//2)
+    return 488,439,780
+
+
+def grid_candidates(gray, bounds=(488,439,780)):
+    cx,cy,size = bounds
+    half = round(.47*size)
+    vertical = cv2.morphologyEx(gray[max(0,cy-half):cy+half],cv2.MORPH_BLACKHAT,np.ones((1,11),np.uint8))
+    horizontal = cv2.morphologyEx(gray[:,max(0,cx-half):cx+half],cv2.MORPH_BLACKHAT,np.ones((11,1),np.uint8))
     px,py = vertical.mean(axis=0),horizontal.mean(axis=1)
     matches = []
     for n in (9,13,19):
-        x,y = axis(px,488,n),axis(py,439,n)
-        if x and y and abs(x[1]-y[1])<1.2:
-            matches.append((min(x[2],y[2]),n,x,y))
+        x,y = axis(px,cx,n,size),axis(py,cy,n,size)
+        if not x or not y or abs(x[1]-y[1])*(n-1)>9:
+            continue
+        grid = Grid(x[0],y[0],x[1],y[1],n)
+        # Allow uneven margins, but keep both outer lines inside the wood.
+        def valid(a,center,length):
+            end = a[0]+(n-1)*a[1]
+            return (a[0]>=0 and end<length and
+                    abs((a[0]+end)/2-center)<=26 and
+                    max(center-a[0],end-center)<=size/2+2)
+        if not valid(x,cx,len(px)) or not valid(y,cy,len(py)):
+            continue
+        # A false 9-line fit on a 19-line board skips eight full lines
+        # on each axis. Never retry it when a stone on the real grid is hidden.
+        def extra_lines(profile,a):
+            mid = np.rint(a[0]+(np.arange(n-1)+.5)*a[1]).astype(int)
+            peaks = profile[mid[:,None]+np.arange(-2,3)].max(axis=1)
+            return np.mean(peaks>7) >= .75
+        if n==9 and extra_lines(px,x) and extra_lines(py,y):
+            continue
+        matches.append((min(x[2],y[2]),n,grid))
     if not matches:
         raise ValueError('等待完整的 9、13 或 19 路棋盘')
-    _,n,x,y = max(matches)
-    return Grid(x[0],y[0],x[1],y[1],n)
+    return [grid for _,_,grid in sorted(matches,reverse=True)]
+
+
+def detect_grid(gray):
+    return grid_candidates(gray)[0]
 
 
 # Sample away from the grid's central cross, star dots and last-move marks.
@@ -197,7 +234,7 @@ def players(f):
     raise ValueError('等待行棋指示' if seen else '等待双方棋色标记')
 
 
-def read(frame):
+def read(frame, preferred=None):
     h,w = frame.shape[:2]
     height = round(w*9/16)
     offset = h-height
@@ -206,8 +243,43 @@ def read(frame):
     offset = max(0, offset)
     f = cv2.resize(frame[offset:], (1492,839), interpolation=cv2.INTER_LINEAR)
     gray = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY)
-    g = detect_grid(gray)
-    grid = Grid(g.x*w/1492, offset+g.y*(h-offset)/839, g.dx*w/1492, g.dy*(h-offset)/839, g.n)
+    candidates = grid_candidates(gray,board_bounds(f))
     mine, turn = players(f)
-    board = stones(frame, grid)
-    return Position(board, turn, mine), grid
+    candidates.sort(key=lambda g:g.n!=preferred)
+    for g in candidates:
+        grid = Grid(g.x*w/1492, offset+g.y*(h-offset)/839, g.dx*w/1492, g.dy*(h-offset)/839, g.n)
+        try:
+            board = stones(frame, grid)
+        except ValueError:
+            continue
+        return Position(board, turn, mine), grid
+    raise ValueError('等待遮挡或落子动画结束')
+
+
+class BoardReader:
+    """Keep the size across resizes, but refit coordinates every frame."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.key = self.locked = self.pending = None
+        self.count = 0
+
+    def read(self, key, frame):
+        if key != self.key:
+            self.reset()
+            self.key = key
+        try:
+            pos,grid = read(frame,self.locked)
+        except ValueError:
+            self.count = 0
+            raise
+        self.count = self.count+1 if self.pending==pos.n else 1
+        self.pending = pos.n
+        if self.locked is None and self.count>=2:
+            self.locked = pos.n
+        if self.locked is not None and pos.n!=self.locked:
+            if self.count<4:
+                raise ValueError('正在确认棋盘路数…')
+            self.locked = pos.n
+        return pos,grid

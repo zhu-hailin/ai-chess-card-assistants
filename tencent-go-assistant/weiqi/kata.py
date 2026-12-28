@@ -18,8 +18,59 @@ class Record:
             raise ValueError('等待提子完成')
         self.initial = self.current = position
         self.moves = []
+        self.previous = None
 
-    def advance(self, new):
+    @staticmethod
+    def checked_play(board,turn,p,previous):
+        result = play(board,turn,p)
+        if p is not None and result==previous:
+            raise ValueError('禁止立即回提')
+        return result
+
+    def validate_move(self,p):
+        board,turn = self.current.board,self.current.turn
+        result = self.checked_play(board,turn,p,self.previous)
+        if self.previous is None and p is not None:
+            # A snapshot cannot tell whether a reversible single capture
+            # was just played. Do not present that recapture as confirmed.
+            removed = [i for i,c in enumerate(board) if c!='.' and result[i]=='.']
+            if len(removed)==1:
+                try:
+                    reverse = play(result,other(turn),removed[0])
+                except ValueError:
+                    return
+                if reverse==board:
+                    raise ValueError('缺少上手记录，请核对劫争')
+
+    def can_rejoin(self,new):
+        old = self.current
+        if old.n!=new.n or old.mine!=new.mine:
+            return False
+        added = tuple((i,c) for i,c in enumerate(new.board) if c!='.' and c!=old.board[i])
+        if not 3<=len(added)<=6:
+            return False
+        expected = other(old.turn) if len(added)%2 else old.turn
+        if new.turn!=expected:
+            return False
+        # Prove that at least one alternating legal sequence leads to the
+        # exact target. Never store a guessed ordering as actual history.
+        def reachable(board,turn,previous,left):
+            if not left:
+                return board==new.board
+            for i,(p,c) in enumerate(left):
+                if c!=turn:
+                    continue
+                try:
+                    nxt = self.checked_play(board,c,p,previous)
+                except ValueError:
+                    continue
+                if reachable(nxt,other(c),board,left[:i]+left[i+1:]):
+                    return True
+            return False
+        return reachable(old.board,old.turn,self.previous,added)
+
+
+    def advance(self, new, *, confirmed_pass=False):
         old = self.current
         if new == old:
             return
@@ -30,19 +81,22 @@ class Record:
             raise ValueError('棋色变化，请重新同步')
         added = [(c,i) for i,c in enumerate(new.board) if c!='.' and old.board[i]!=c]
         if not added and new.board == old.board:
+            if not confirmed_pass:
+                raise ValueError('等待确认停一手')
             added = [(old.turn, None)]
         if len(added) == 2:
             added.sort(key=lambda m:m[0]!=old.turn)
         if not 1 <= len(added) <= 2:
             raise ValueError('等待提子完成或重新同步')
-        turn, board = old.turn, old.board
+        turn, board, previous = old.turn, old.board, self.previous
         for c,p in added:
             if c != turn:
                 raise ValueError('等待行棋方更新')
-            board = play(board, c, p)
+            previous,board = board,self.checked_play(board,c,p,previous)
             turn = other(turn)
         if board != new.board or turn != new.turn:
             raise ValueError('等待棋盘与回合一致')
+        self.previous = previous
         self.moves.extend((c,coord(p,new.n)) for c,p in added)
         self.current = new
 
@@ -72,6 +126,10 @@ def parse_result(r,n):
         raise ValueError('归属数据与棋盘大小不符')
     return Analysis(point(best['move'],n),root['winrate'],root['scoreLead'],
                     root['visits'],ownership,r.get('isDuringSearch',False))
+
+
+class EngineExited(RuntimeError):
+    """The analysis output pipe closed unexpectedly."""
 
 
 class Engine:
@@ -113,8 +171,12 @@ class Engine:
         except queue.Empty:
             return None
         if line is None:
-            raise RuntimeError('KataGo 意外退出，请查看引擎日志')
+            raise EngineExited('KataGo 意外退出，请查看引擎日志')
         r = json.loads(line)
+        if r.get('id') is not None and (not self.active or r['id']!=self.active['id']):
+            if 'error' in r:
+                logging.warning('忽略非当前请求的错误 %s %s',r['id'],r['error'])
+            return None
         if 'error' in r:
             raise RuntimeError(r['error'])
         if 'warning' in r:
@@ -123,6 +185,11 @@ class Engine:
         if not self.active or r.get('id')!=self.active['id']:
             return None
         n = self.active['boardXSize']
+        moves = self.active.get('moves',[])
+        expected = other(moves[-1][0]) if moves else self.active.get('initialPlayer')
+        reported = r.get('rootInfo',{}).get('currentPlayer')
+        if reported and expected and reported!=expected:
+            raise ValueError('引擎行棋方与棋谱不符')
         if not r.get('isDuringSearch'):
             self.active = None
         if not r.get('moveInfos'):

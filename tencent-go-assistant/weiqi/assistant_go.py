@@ -14,8 +14,8 @@ import threading
 import time
 import tkinter as tk
 from PIL import Image, ImageDraw, ImageFont, ImageTk
-from board import EMPTY, FILES, TITLES, coord, play, BoardReader
-from kata import HERE, Engine, Record
+from board import EMPTY, FILES, TITLES, coord, BoardReader
+from kata import HERE, Engine, EngineExited, Record
 
 BG = '#102327'
 FG = '#f2faf7'
@@ -33,6 +33,15 @@ class Ring(Marks):
         self.canvas.create_oval(x-4,y-4,x+4,y+4,fill='#14ffb1',outline='#0b2838',width=2)
 
 
+def cursor_in_client(key):
+    if not key or capture.u.GetForegroundWindow()!=key[0]:
+        return None
+    pt = wt.POINT()
+    if capture.u.GetCursorPos(ct.byref(pt)) and capture.u.ScreenToClient(key[0],ct.byref(pt)):
+        return pt.x,pt.y
+    return None
+
+
 def watch(events, stop, resync):
     reader = BoardReader()
     last = None
@@ -41,18 +50,21 @@ def watch(events, stop, resync):
         key = None
         try:
             key = capture.find(TITLES)
+            before = cursor_in_client(key)
             frame = capture.capture(key,TITLES) if key else None
+            after = cursor_in_client(key)
             if frame is None:
+                reader.reset()
                 raise ValueError('等待微信「腾讯围棋」')
             if resync.is_set():
                 resync.clear()
                 reader.reset()
                 last = None
-            pos, grid = reader.read(key,frame)
+            cursors = tuple(pt for pt in (before,after) if pt is not None)
+            pos, grid = reader.read(key,frame,cursors)
             h,w = frame.shape[:2]
             value = (key, w, h, pos, grid)
-            # Moving the cursor can nudge the fitted grid by a fraction of
-            # a pixel. Keep the newest coordinates without resetting the turn.
+            # Coordinate refinements do not change the position.
             repeats = repeats+1 if value[:4] == last else 1
             last = value[:4]
             events.put(('frame',(time.monotonic(),value,repeats,'')))
@@ -64,6 +76,46 @@ def watch(events, stop, resync):
             last = None
             events.put(('frame',(time.monotonic(),None,0,'识别异常，请查看日志')))
         stop.wait(.21 if key else .65)
+
+
+class SearchMonitor:
+    """UI-side watchdog. A blocked engine thread cannot silence this timer."""
+    FIRST_REPORT = 30.0
+    STALL = 5.0
+
+    def __init__(self):
+        self.start()
+
+    def start(self):
+        self.progress = self.report = time.monotonic()
+        self.visits = None
+        self.fault = ''
+
+    def update(self,answer,error):
+        now = time.monotonic()
+        if error:
+            self.fault = error
+            return
+        self.report = now
+        if not answer.searching:
+            self.fault = '搜索已停止，请重新同步'
+            return
+        if self.visits is None or answer.visits>self.visits:
+            self.progress = now
+            self.visits = answer.visits
+            self.fault = ''
+
+    def check(self):
+        if self.fault:
+            return self.fault
+        now = time.monotonic()
+        if self.visits is None:
+            return '等待首个结果超时，请检查引擎日志' if now-self.report>=self.FIRST_REPORT else ''
+        if now-self.report>=self.STALL:
+            return '引擎未响应，等待恢复'
+        if now-self.progress>=self.STALL:
+            return '搜索次数停止增长，等待恢复'
+        return ''
 
 
 def analyze(tasks, events, stop):
@@ -93,14 +145,17 @@ def analyze(tasks, events, stop):
                     events.put(('answer',(task['id'],result,'')))
                     if not result.searching:
                         task = None
-            except Exception:
+            except Exception as exc:
                 logging.exception('分析失败')
+                if task:
+                    exited = (isinstance(exc,(EngineExited,BrokenPipeError)) or
+                              (engine is not None and engine.proc.poll() is not None))
+                    reason = '引擎已退出' if exited else '分析失败'
+                    events.put(('answer',(task['id'],None,reason+'，请重新同步')))
+                task = None
                 if engine:
                     engine.close()
                     engine = None
-                if task:
-                    events.put(('answer',(task['id'],None,'分析失败，请重新同步')))
-                task = None
     finally:
         if engine:
             engine.close()
@@ -173,6 +228,10 @@ class App:
         self.history = {}
         self.running = False
         self.last_valid = 0
+        self.monitor = SearchMonitor()
+        self.alert = ''
+        self.rebased = False
+        self.pass_offer = self.pass_choice = self.saved = None
         self.status, self.error = '连接微信中…',''
         self.overlay = True
         self.stamp = 0
@@ -214,14 +273,23 @@ class App:
 
     def pause(self):
         self.running = False
+        self.alert = ''
         self.version += 1
         self.tasks.put({})
         self.answer = None
 
+    def confirm_pass(self,event=None):
+        if self.pass_offer and time.monotonic()-self.stamp<.85:
+            self.pass_choice = self.pass_offer
+
     def reset(self):
+        if self.record:
+            self.saved = self.record
+        self.pass_offer = self.pass_choice = None
         self.resync.set()
         self.pause()
         self.history.clear()
+        self.rebased = False
         self.record = self.answer = self.grid = None
         self.ring.hide()
         self.status,self.error = '重新同步中…',''
@@ -229,30 +297,66 @@ class App:
     def frame(self, stamp, value, repeats, error):
         self.stamp = stamp
         self.grid = None
+        self.pass_offer = None
         if not value or repeats < 2:
+            self.pass_choice = None
             self.status = error or '同步棋局中…'
             return
         key,w,h,pos,grid = value
+        choice = self.pass_choice
+        self.pass_choice = None
         changed = not self.record or key != self.key or pos != self.record.current
         if changed:
+            rebased = False
             try:
                 if not self.record or key != self.key:
-                    self.record = Record(pos)
+                    previous = self.record or self.saved
+                    if previous and previous.current==pos:
+                        self.record = previous
+                    else:
+                        self.record = Record(pos)
+                    self.saved = None
                 else:
-                    if self.record.current.board == pos.board and repeats < 5:
-                        self.status = '核对行棋方…'
+                    old = self.record.current
+                    if old.board!=pos.board and not pos.board.strip('.') and repeats<8:
+                        self.status = '确认是否开始新对局…'
                         return
-                    self.record.advance(pos)
+                    if old.board==pos.board and old.mine==pos.mine and old.turn!=pos.turn:
+                        if repeats<5:
+                            self.status = '核对行棋方…'
+                            return
+                        if choice!=(key,old,pos):
+                            self.pass_offer = (key,old,pos)
+                            self.status = '盘面未变，行棋方已切换'
+                            return
+                        self.record.advance(pos,confirmed_pass=True)
+                    else:
+                        try:
+                            self.record.advance(pos)
+                        except ValueError:
+                            if (repeats<8 or stamp-self.last_valid<2
+                                    or not self.record.can_rejoin(pos)):
+                                raise
+                            self.record = Record(pos)
+                            rebased = True
+                            logging.info('连续 %d 帧确认新局面，漏手后重新接入，未补写棋谱',repeats)
             except ValueError as e:
+                if repeats in (2,5,8) or repeats%30==0:
+                    before = self.record.current.board if self.record else ''
+                    diff = [coord(i,pos.n) for i,(a,b) in enumerate(zip(before,pos.board)) if a!=b]
+                    logging.info('棋谱校验等待 %d 帧 %s 变化 %d %s',repeats,e,len(diff),' '.join(diff[:16]))
                 self.status = str(e)
                 return
             self.key = key
             if not self.record.moves:
+                self.rebased = rebased
                 self.history.clear()
         if changed or not self.running:
             self.running = True
             self.version += 1
             self.answer,self.error = None,''
+            self.monitor.start()
+            self.alert = ''
             self.tasks.put(self.record.query(self.version))
             logging.info('棋局 %d路 黑%d 白%d 我执%s 轮到%s',pos.n,pos.board.count('B'),pos.board.count('W'),
                          NAMES[pos.mine],NAMES[pos.turn])
@@ -263,13 +367,17 @@ class App:
     def accept(self, version, answer, error):
         if str(self.version)!=version or not self.record:
             return
+        self.monitor.update(answer,error)
         if answer:
             pos = self.record.current
             try:
-                play(pos.board,pos.turn,answer.move)
-            except ValueError:
-                logging.exception('建议与棋盘不符')
-                self.error = '请重新同步棋局'
+                self.record.validate_move(answer.move)
+            except ValueError as exc:
+                if self.error!=str(exc):
+                    logging.warning('隐藏无效建议 %s %s',coord(answer.move,pos.n),exc)
+                self.answer = None
+                self.ring.hide()
+                self.error = str(exc)
                 return
             if not self.answer or self.answer.move!=answer.move:
                 logging.info('候选 %s 搜索 %d 次',coord(answer.move,pos.n),answer.visits)
@@ -283,10 +391,21 @@ class App:
                 self.frame(*data)
             else:
                 self.accept(*data)
-        if self.grid and time.monotonic()-self.stamp > .85:
+        if (self.grid or self.pass_offer) and time.monotonic()-self.stamp > .85:
+            self.pass_offer = self.pass_choice = None
             self.grid,self.status = None,'正在同步棋局…'
         if self.running and not self.grid and time.monotonic()-self.last_valid>1.5:
             self.pause()
+        if self.running:
+            fault = self.monitor.check()
+            if fault!=self.alert:
+                if fault:
+                    logging.warning('分析监控 请求 %s 搜索次数 %s %s',self.version,self.monitor.visits,fault)
+                else:
+                    logging.info('搜索恢复 请求 %s 搜索次数 %s',self.version,self.monitor.visits)
+                self.alert = fault
+            if fault:
+                self.answer = None
         suggestion = self.answer if self.grid else None
         if (self.overlay and suggestion and suggestion.move is not None and
                 self.record.current.turn==self.record.current.mine):
@@ -294,7 +413,7 @@ class App:
             self.ring.update((key,w,h,0,grid.at(suggestion.move)))
         else:
             self.ring.hide()
-        state = (self.version,self.status,self.error,suggestion,self.heat,bool(self.grid))
+        state = (self.version,self.status,self.error,self.alert,suggestion,self.heat,bool(self.grid),self.pass_offer)
         if state != self.last_draw:
             self.draw(suggestion)
             self.last_draw = state
@@ -336,8 +455,15 @@ class App:
             if mine and p is not None:
                 marker = (self.version,p)
         else:
-            text(16,448,self.status or self.error or '正在分析…',17,MINT,bold=True)
-            text(16,484,'等待当前局面的胜率与目差',13,MUTED)
+            text(16,448,self.status or self.alert or self.error or '正在分析…',17,MINT,bold=True)
+            if self.pass_offer:
+                side = NAMES[self.pass_offer[1].turn]
+                c.create_rectangle(d(16),d(469),d(218),d(502),fill=MINT,outline='',tags='confirm_pass')
+                c.create_text(d(117),d(485),text=f'确认{side}方停一手',fill=BG,
+                              font=('Microsoft YaHei UI',-d(14),'bold'),tags='confirm_pass')
+                c.tag_bind('confirm_pass','<Button-1>',self.confirm_pass)
+            else:
+                text(16,484,'查看日志可检查异常详情' if self.alert else '等待当前局面的胜率与目差',13,MUTED)
         if marker != self.last_marker:
             self.last_marker = marker
             self.marker_start = time.monotonic()
@@ -347,7 +473,8 @@ class App:
         text(108,535,'━ 黑方',12,MINT)
         text(167,535,'━ 白方',12)
         if self.history:
-            text(384,535,f'已跟踪 {len(self.record.moves)} 手',12,MUTED,True)
+            prefix = '重连后' if self.rebased else '已跟踪'
+            text(384,535,f'{prefix} {len(self.record.moves)} 手',12,MUTED,True)
         self.trend()
         text(16,666,(f'{pos.n} 路' if pos else '自动识别路数')+'   ·   中国规则   ·   贴 7.5 目',12,MUTED)
         detail = '深色偏黑  浅色偏白' if ownership else (f'黑 {board.count("B")}    白 {board.count("W")}' if pos else '')
